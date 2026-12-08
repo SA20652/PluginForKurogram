@@ -1,0 +1,1243 @@
+from decimal import Decimal, getcontext
+from typing import Any, List, Dict, Optional, Tuple
+import traceback
+
+from android_utils import run_on_ui_thread, log as logcat
+from base_plugin import BasePlugin, MethodHook, MethodReplacement, MenuItemData, MenuItemType
+from client_utils import get_last_fragment, run_on_queue, get_user_config, get_messages_controller, get_account_instance, get_send_messages_helper
+from hook_utils import find_class, set_private_field, get_private_field
+from java.lang import Long as JavaLong, Boolean as JavaBoolean, Runnable, Integer as JavaInteger
+from java.lang.reflect import Modifier
+from java import jclass, dynamic_proxy
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Input, Header, Divider, Switch, Text
+
+from org.telegram.tgnet.tl import TL_stars
+from org.telegram.ui.Stars import StarsController
+from org.telegram.messenger import MessagesController, UserConfig, NotificationCenter, AndroidUtilities
+
+
+__id__ = "telegram_plus"
+__name__ = "TelegramPlus"
+__description__ = "Профиль, звёзды/GRAM, Premium, докачка файлов, безлимитные закрепления и локальное переименование чатов."
+__author__ = "@Lopichick"
+__version__ = "2.1.0"
+__icon__ = "Developer/8"
+__min_version__ = "12.1.1"
+
+getcontext().prec = 10
+
+NEW_VERSION = Modifier.isAbstract(TL_stars.StarsAmount.getClass().getModifiers())
+HAS_TON = any(x.getName() == "ton" for x in StarsController.getClass().getDeclaredFields())
+
+STARS_AMOUNT = "custom_stars_amount"
+GRAM_AMOUNT = "custom_gram_amount"
+
+AUTHOR_USERNAME = "lopichick"
+AUTHOR_BADGE_MARK = "🛠 Автор плагина TelegramPlus"
+
+PINS_STATE_FILE = "telegram_plus_pins_state.json"
+DEFAULT_MAX_PINS = 100000
+
+RENAMES_FILE = "telegram_plus_renames.json"
+ORIGINALS_FILE = "telegram_plus_originals.json"
+
+ID_ERA_TABLE = [
+    (10_000_000, "2013 или раньше"),
+    (100_000_000, "2013–2014"),
+    (200_000_000, "2015–2016"),
+    (400_000_000, "2017–2018"),
+    (700_000_000, "2018–2019"),
+    (1_000_000_000, "2019–2020"),
+    (1_500_000_000, "2020–2021"),
+    (2_000_000_000, "2021–2022"),
+    (5_000_000_000, "2022–2023"),
+    (7_000_000_000, "2023–2024"),
+    (99_999_999_999, "2024 или позже"),
+]
+
+
+def estimate_registration_era(user_id: int) -> str:
+    for threshold, label in ID_ERA_TABLE:
+        if user_id < threshold:
+            return label
+    return "неизвестно"
+
+
+class TelegramPlusPlugin(BasePlugin):
+    stars_amount: Decimal = Decimal("1000")
+    gram_amount: Decimal = Decimal("10")
+
+    def __init__(self):
+        super().__init__()
+        self.hooks_pi = []
+        self.real_user_id = 0
+        self.plugin_handlers = {}
+        self._pending_phone = {}
+        self._download_hooks = []
+        self.__dict__["_wake_lock"] = None
+        self.__dict__["_polling"] = False
+
+        # Unlimited Pins
+        self._pins_original_limits: List[int] = []
+        self._pins_hook_refs: List[Any] = []
+        self._pins_restored_folders: Dict[str, bool] = {}
+        self._pins_in_restore: bool = False
+        self._pins_save_debounce_pending: bool = False
+
+        # Chat Renamer (local)
+        self.renames: Dict[str, str] = {}
+        self.originals: Dict[str, str] = {}
+        self._rename_hooks: List[Any] = []
+
+
+    # ================= USER ОБЪЕКТ =================
+    def modify_user_identity(self, user_object):
+        if not user_object or not hasattr(user_object, 'id'):
+            return
+
+        try:
+            if hasattr(user_object, 'phone') and user_object.phone and user_object.id != self.real_user_id:
+                phone = str(user_object.phone).strip()
+                if phone:
+                    self._pending_phone[int(user_object.id)] = phone
+        except Exception:
+            pass
+
+        try:
+            uname = getattr(user_object, 'username', None)
+            if uname and str(uname).lower() == AUTHOR_USERNAME:
+                self._author_id_seen = int(user_object.id)
+        except Exception:
+            pass
+
+        # --- Chat Renamer: reapply local rename on every user object we see ---
+        try:
+            key = str(int(user_object.id))
+            if key in self.renames:
+                user_object.first_name = self.renames[key]
+                user_object.last_name = ""
+        except Exception:
+            pass
+
+        if user_object.id != self.real_user_id:
+            return
+
+        if not self.get_setting("enabled", True):
+            return
+
+        try:
+            if self.get_setting("phone_enabled", True):
+                custom_number = self.get_setting("custom_phone_num", "").strip()
+                if custom_number:
+                    user_object.phone = custom_number
+        except Exception as e:
+            self.log(f"Ошибка при подмене номера: {e}")
+
+        try:
+            if self.get_setting("username_enabled", True):
+                custom_username = self.get_setting("custom_username", "").strip().lstrip("@")
+                if custom_username:
+                    user_object.username = custom_username
+                    if hasattr(user_object, 'usernames') and user_object.usernames:
+                        try:
+                            for uname_entry in user_object.usernames:
+                                if hasattr(uname_entry, 'username'):
+                                    uname_entry.username = custom_username
+                        except Exception as inner_e:
+                            self.log(f"Ошибка при подмене списка usernames: {inner_e}")
+        except Exception as e:
+            self.log(f"Ошибка при подмене username: {e}")
+
+        try:
+            if self.get_setting("premium_enabled", False):
+                user_object.premium = True
+                if hasattr(user_object, 'flags'):
+                    user_object.flags |= (1 << 28)
+        except Exception as e:
+            self.log(f"Ошибка при включении Fake Premium: {e}")
+
+        try:
+            if self.get_setting("verified_enabled", False) and hasattr(user_object, 'verified'):
+                user_object.verified = True
+        except Exception as e:
+            self.log(f"Ошибка при включении verified-бейджа: {e}")
+
+    def modify_user_full(self, user_full_object):
+        try:
+            if not user_full_object:
+                return
+
+            uid = getattr(user_full_object, 'id', None)
+            if uid is None:
+                return
+            uid = int(uid)
+
+            try:
+                if self.get_setting("show_id_enabled", True) and hasattr(user_full_object, 'about'):
+                    info_lines = []
+                    if self.get_setting("show_id_number", True):
+                        info_lines.append(f"ID: {uid}")
+
+                    if self.get_setting("show_phone_number", True) and uid != self.real_user_id:
+                        known_phone = self._pending_phone.get(uid)
+                        if known_phone:
+                            info_lines.append(f"Телефон: +{known_phone}")
+
+                    if self.get_setting("show_id_era", True):
+                        info_lines.append(f"Примерный период регистрации: {estimate_registration_era(uid)}")
+
+                    if self.get_setting("author_badge_enabled", True) and getattr(self, "_author_id_seen", None) == uid:
+                        info_lines.append(AUTHOR_BADGE_MARK)
+
+                    if info_lines:
+                        original_about = getattr(user_full_object, 'about', None) or ""
+                        info_block = "\n".join(info_lines)
+                        marker = "— TelegramPlus —"
+                        if marker not in original_about:
+                            separator = f"\n\n{marker}\n" if original_about else f"{marker}\n"
+                            user_full_object.about = f"{original_about}{separator}{info_block}"
+            except Exception as e:
+                self.log(f"Ошибка при добавлении инфо-блока: {e}")
+
+            if uid != self.real_user_id:
+                return
+            if not self.get_setting("enabled", True):
+                return
+
+            if self.get_setting("birthday_enabled", False):
+                raw = self.get_setting("custom_birthday", "").strip()
+                if raw:
+                    parts = raw.split(".")
+                    if len(parts) in (2, 3):
+                        day = int(parts[0])
+                        month = int(parts[1])
+                        year = int(parts[2]) if len(parts) == 3 and parts[2].strip() else None
+
+                        BirthdayCls = None
+                        for cls_name in ("org.telegram.tgnet.TLRPC$TL_birthday", "org.telegram.tgnet.tl.TL_account$TL_birthday"):
+                            BirthdayCls = find_class(cls_name)
+                            if BirthdayCls is not None:
+                                break
+
+                        if BirthdayCls is not None and hasattr(user_full_object, 'birthday'):
+                            b = BirthdayCls()
+                            b.day = day
+                            b.month = month
+                            if year:
+                                b.year = year
+                                try:
+                                    b.flags |= 1
+                                except Exception:
+                                    pass
+                            user_full_object.birthday = b
+                            try:
+                                if hasattr(user_full_object, 'flags2'):
+                                    user_full_object.flags2 |= (1 << 19)
+                            except Exception:
+                                pass
+                        else:
+                            self.log("[birthday] класс/поле birthday не найдены в этой версии клиента")
+                    else:
+                        self.log("[birthday] неверный формат, нужно ДД.ММ или ДД.ММ.ГГГГ")
+
+        except Exception as e:
+            self.log(f"Ошибка в modify_user_full: {e}")
+
+    def on_plugin_load(self):
+        try:
+            self.real_user_id = get_user_config().getClientUserId()
+            if not self.real_user_id:
+                self.log("Не удалось получить ID пользователя. Плагин отключен.")
+                return
+        except Exception as e:
+            self.log(f"Ошибка при получении ID пользователя: {e}")
+            return
+
+        self.set_amount(self.get_setting(STARS_AMOUNT, "1000"), ignore=True, gram=False)
+        if HAS_TON:
+            self.set_amount(self.get_setting(GRAM_AMOUNT, "10"), ignore=True, gram=True)
+
+        class GenericHook(MethodHook):
+            def __init__(self, plugin, modification_func):
+                super().__init__()
+                self.plugin = plugin
+                self.modification_func = modification_func
+
+            def process(self, user):
+                self.modification_func(user)
+
+        class UserGetHook(GenericHook):
+            def after_hooked_method(self, param):
+                self.process(param.getResult())
+
+        class UserPutHook(GenericHook):
+            def before_hooked_method(self, param):
+                if param.args:
+                    self.process(param.args[0])
+
+        class UserListPutHook(GenericHook):
+            def before_hooked_method(self, param):
+                if param.args and param.args[0]:
+                    try:
+                        user_list_pi = param.args[0]
+                        for i in range(user_list_pi.size()):
+                            self.process(user_list_pi.get(i))
+                    except Exception as e:
+                        self.plugin.log(f"Ошибка в UserListPutHook: {e}")
+
+        class ProcessUpdatesHook(GenericHook):
+            def before_hooked_method(self, param):
+                if param.args and param.args[0]:
+                    updates_obj = param.args[0]
+                    if hasattr(updates_obj, 'users') and updates_obj.users:
+                        for user in updates_obj.users:
+                            self.process(user)
+
+        class UserFullGetHook(MethodHook):
+            def __init__(self, plugin):
+                self.plugin = plugin
+
+            def after_hooked_method(self, param):
+                try:
+                    self.plugin.modify_user_full(param.getResult())
+                except Exception as e:
+                    self.plugin.log(f"Ошибка в UserFullGetHook: {e}")
+
+        self.plugin_handlers = {
+            "get": UserGetHook(self, self.modify_user_identity),
+            "put": UserPutHook(self, self.modify_user_identity),
+            "list_put": UserListPutHook(self, self.modify_user_identity),
+            "updates": ProcessUpdatesHook(self, self.modify_user_identity),
+        }
+
+        self.setup_hooks()
+
+        try:
+            for cls_name, method_name in (
+                ("org.telegram.messenger.MessagesController", "getUserFull"),
+                ("org.telegram.messenger.MessagesStorage", "getUserFull"),
+            ):
+                try:
+                    TargetClass = find_class(cls_name)
+                    method = TargetClass.getClass().getDeclaredMethod(method_name, JavaLong.TYPE)
+                    method.setAccessible(True)
+                    self.hooks_pi.append(self.hook_method(method, UserFullGetHook(self)))
+                except Exception as e:
+                    self.log(f"UserFull-хук недоступен для {cls_name}.{method_name}: {e}")
+        except Exception as e:
+            self.log(f"Ошибка при настройке хуков UserFull: {e}")
+
+        try:
+            getBalance = StarsController.getClass().getDeclaredMethod(
+                "getBalance", JavaBoolean.TYPE, Runnable.getClass(), JavaBoolean.TYPE
+            )
+            self.hook_method(getBalance, GetBalanceHook(self))
+        except Exception as e:
+            self.log(f"Не удалось установить хук баланса звёзд/GRAM: {e}")
+
+        self._install_download_hooks()
+        if self.get_setting("block_sleep_while_downloading", False):
+            self._start_polling()
+
+        # Unlimited Pins
+        try:
+            self._pins_original_limits = self._pins_read_current_limits()
+            if self.get_setting("pins_enabled", True):
+                self._pins_apply_limits(self._pins_get_max_value())
+            self._pins_install_hooks()
+        except Exception as e:
+            self.log(f"[pins] Ошибка при инициализации: {e}")
+
+        # Chat Renamer
+        try:
+            self.renames = self._json_read(RENAMES_FILE, {})
+            self.originals = self._json_read(ORIGINALS_FILE, {})
+            self._rename_install_hooks()
+            self._rename_add_menu_items()
+        except Exception as e:
+            self.log(f"[rename] Ошибка при инициализации: {e}")
+
+
+    def setup_hooks(self):
+        hook_configs = [
+            ("org.telegram.messenger.UserConfig", "getCurrentUser", [], self.plugin_handlers["get"]),
+            ("org.telegram.messenger.MessagesController", "getUser", [JavaLong.TYPE], self.plugin_handlers["get"]),
+            ("org.telegram.messenger.MessagesStorage", "getUser", [JavaLong.TYPE], self.plugin_handlers["get"]),
+            ("org.telegram.messenger.MessagesController", "putUser", [find_class("org.telegram.tgnet.TLRPC$User"), JavaBoolean.TYPE], self.plugin_handlers["put"]),
+            ("org.telegram.messenger.MessagesStorage", "putUsersAndChats", [find_class("java.util.ArrayList"), find_class("java.util.ArrayList"), JavaBoolean.TYPE, JavaBoolean.TYPE], self.plugin_handlers["list_put"]),
+            ("org.telegram.messenger.MessagesController", "processUpdates", [find_class("org.telegram.tgnet.TLRPC$Updates"), JavaBoolean.TYPE], self.plugin_handlers["updates"]),
+        ]
+
+        for class_name, method_name, args, handler in hook_configs:
+            try:
+                TargetClass = find_class(class_name)
+                method = TargetClass.getClass().getDeclaredMethod(method_name, *args)
+                method.setAccessible(True)
+                self.hooks_pi.append(self.hook_method(method, handler))
+            except Exception as e:
+                self.log(f"Не удалось установить хук на {class_name}.{method_name}: {e}")
+
+    def on_plugin_unload(self):
+        try:
+            self._stop_polling()
+        except Exception:
+            pass
+        try:
+            self._release_wake_lock()
+        except Exception:
+            pass
+        for h in getattr(self, "_download_hooks", []):
+            try:
+                self.unhook_method(h)
+            except Exception:
+                pass
+        self._download_hooks.clear()
+
+        try:
+            if self.get_setting("pins_persist", True):
+                self._pins_save_state()
+            if self.get_setting("pins_restore_on_unload", True):
+                self._pins_restore_limits()
+        except Exception as e:
+            self.log(f"[pins] Ошибка при выгрузке: {e}")
+
+        for h in getattr(self, "_rename_hooks", []):
+            try:
+                self.unhook_method(h)
+            except Exception:
+                pass
+        try:
+            self.remove_menu_item("tgplus_rename_btn")
+            self.remove_menu_item("tgplus_reset_btn")
+        except Exception:
+            pass
+
+
+    def set_amount(self, value, ignore: bool = False, gram: bool = False):
+        setting = STARS_AMOUNT if not gram else GRAM_AMOUNT
+        value = str(value)
+        try:
+            if ignore:
+                self.set_setting(setting, value)
+                setattr(self, "stars_amount" if not gram else "gram_amount", Decimal(value))
+                return
+
+            value = Decimal(value)
+            current = self.stars_amount if not gram else self.gram_amount
+
+            if current < 10**10 and value > 10**10:
+                def show_alert():
+                    alert = AlertDialogBuilder(get_last_fragment().getParentActivity())
+                    alert.set_title("Внимание")
+                    alert.set_message('Вы пытаетесь установить слишком большое значение. При таком значении приложение может подвисать или падать. Выберите значение поменьше. Нажимая "ОК", вы принимаете возможные риски.')
+                    alert.set_positive_button("ОК", lambda a, b: (self.set_amount(value, True, gram)))
+                    alert.set_negative_button("Отмена")
+                    alert.show()
+
+                run_on_ui_thread(show_alert)
+                self.set_setting(setting, str(current))
+            else:
+                self.set_setting(setting, str(value))
+                setattr(self, "stars_amount" if not gram else "gram_amount", Decimal(value))
+                return
+        except ValueError:
+            self.set_setting(setting, str(self.stars_amount if not gram else self.gram_amount))
+            BulletinHelper.show_error("Некорректное значение")
+        except Exception as e:
+            self.log(f"{e.__traceback__.tb_lineno}: Ошибка при установке количества: {e}")
+
+    def _find_declared_methods(self, cls, name):
+        try:
+            methods = cls.getDeclaredMethods()
+            result = []
+            for i in range(len(methods)):
+                try:
+                    if methods[i].getName() == name:
+                        result.append(methods[i])
+                except Exception:
+                    pass
+            return result
+        except Exception:
+            return []
+
+    def _install_download_hooks(self):
+        try:
+            fl = find_class("org.telegram.messenger.FileLoader")
+            cmc = find_class("org.telegram.ui.Cells.ChatMessageCell")
+        except Exception:
+            fl = cmc = None
+
+        if fl is not None:
+            for m in self._find_declared_methods(fl, "changePriority"):
+                self._safe_hook_download(m, PriorityKeepHook(self))
+
+        if cmc is not None:
+            for m in self._find_declared_methods(cmc, "cancelLoading"):
+                self._safe_hook_download(m, CancelLoadingKeepHook(self))
+
+    def _safe_hook_download(self, method, hook):
+        try:
+            ref = self.hook_method(method, hook)
+            if ref is not None:
+                self._download_hooks.append(ref)
+        except Exception as e:
+            self.log(f"[download] не удалось установить хук {method}: {e}")
+
+    def _start_polling(self):
+        if getattr(self, "_polling", False):
+            return
+        self.__dict__["_polling"] = True
+        self._poll_tick()
+
+    def _stop_polling(self):
+        self.__dict__["_polling"] = False
+
+    def _poll_tick(self):
+        if not getattr(self, "_polling", False):
+            return
+        try:
+            self._sync_wake_lock()
+        except Exception:
+            pass
+        if not getattr(self, "_polling", False):
+            return
+        try:
+            self._post_delayed(self._poll_tick, 7000)
+        except Exception:
+            pass
+
+    def _sync_wake_lock(self):
+        if not getattr(self, "_polling", False) or not self.get_setting("block_sleep_while_downloading", False):
+            self._release_wake_lock()
+            return
+        if self._has_active_downloads():
+            self._acquire_wake_lock()
+        else:
+            self._release_wake_lock()
+
+    def _has_active_downloads(self):
+        try:
+            from java.util import ArrayList as JArrayList
+            from org.telegram.messenger import FileLoader
+            accounts = [0]
+            try:
+                accounts = range(UserConfig.getActivatedAccountsCount())
+            except Exception:
+                pass
+            for account in accounts:
+                loader = FileLoader.getInstance(account)
+                files = JArrayList()
+                loader.getCurrentLoadingFiles(files)
+                if files is not None and files.size() > 0:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _acquire_wake_lock(self):
+        try:
+            if getattr(self, "_wake_lock", None) is not None:
+                return
+            from android.os import PowerManager
+            from org.telegram.messenger import ApplicationLoader
+            context = ApplicationLoader.applicationContext
+            if context is None:
+                return
+            pm = context.getSystemService(PowerManager.POWER_SERVICE)
+            if pm is None:
+                return
+            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "extera:telegram_plus_download")
+            try:
+                wl.setReferenceCounted(False)
+            except Exception:
+                pass
+            wl.acquire()
+            self.__dict__["_wake_lock"] = wl
+        except Exception:
+            pass
+
+    def _release_wake_lock(self):
+        try:
+            wl = getattr(self, "_wake_lock", None)
+            if wl is not None:
+                if wl.isHeld():
+                    wl.release()
+                self.__dict__["_wake_lock"] = None
+        except Exception:
+            pass
+
+    def _post_delayed(self, fn, ms):
+        try:
+            from java import dynamic_proxy as _dp
+            from java.lang import Runnable as _R
+            from android.os import Handler, Looper
+
+            class _Runnable(_dp(_R)):
+                def run(self_d):
+                    try:
+                        self_d._fn()
+                    except Exception:
+                        pass
+
+            runner = _Runnable()
+            runner._fn = fn
+            Handler(Looper.getMainLooper()).postDelayed(runner, ms)
+        except Exception:
+            pass
+
+    # ================= UNLIMITED PINS (chats) =================
+    def _pins_get_cache_dir(self) -> str:
+        try:
+            from com.exteragram.messenger.plugins import PluginsController
+            plugins_dir = PluginsController.getInstance().pluginsDir.getAbsolutePath()
+            import os
+            cache_dir = os.path.join(plugins_dir, "cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            return cache_dir
+        except Exception:
+            import os
+            fallback = os.path.join(os.getcwd(), "cache")
+            os.makedirs(fallback, exist_ok=True)
+            return fallback
+
+    def _json_read(self, file_name: str, default: Any):
+        try:
+            import os, json
+            path = os.path.join(self._pins_get_cache_dir(), file_name)
+            if not os.path.exists(path):
+                return json.loads(json.dumps(default))
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            self.log(f"JSON read error for {file_name}: {e}")
+            import json
+            return json.loads(json.dumps(default))
+
+    def _json_write(self, file_name: str, data: Any):
+        try:
+            import os, json
+            path = os.path.join(self._pins_get_cache_dir(), file_name)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except Exception as e:
+            self.log(f"JSON write error for {file_name}: {e}")
+
+    def _pins_list_active_accounts(self) -> List[int]:
+        accounts: List[int] = []
+        try:
+            for account_id in range(UserConfig.MAX_ACCOUNT_COUNT):
+                try:
+                    uc = UserConfig.getInstance(account_id)
+                    if uc.isClientActivated():
+                        accounts.append(account_id)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        if not accounts:
+            try:
+                accounts = [UserConfig.selectedAccount]
+            except Exception:
+                accounts = [0]
+        return accounts
+
+    def _pins_list_folder_ids(self, account_id: int) -> List[int]:
+        folder_ids: List[int] = [0]
+        try:
+            mc = MessagesController.getInstance(account_id)
+            filters = getattr(mc, "dialogFilters", None)
+            if filters is not None:
+                try:
+                    size = filters.size() if hasattr(filters, "size") else len(filters)
+                    for i in range(size):
+                        try:
+                            folder_id = int(filters.get(i).id if hasattr(filters, "get") else filters[i].id)
+                            if folder_id not in folder_ids:
+                                folder_ids.append(folder_id)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return folder_ids
+
+    def _pins_collect_pinned_for_folder(self, account_id: int, folder_id: int) -> List[int]:
+        result: List[int] = []
+        try:
+            mc = MessagesController.getInstance(account_id)
+            dialogs = mc.getDialogs(folder_id)
+            size = dialogs.size() if hasattr(dialogs, "size") else len(dialogs)
+            for i in range(size):
+                d = dialogs.get(i) if hasattr(dialogs, "get") else dialogs[i]
+                if getattr(d, "isFolder", False):
+                    continue
+                if getattr(d, "pinned", False):
+                    try:
+                        result.append(int(d.id))
+                    except Exception:
+                        pass
+                else:
+                    break
+        except Exception as e:
+            self.log(f"[pins] collect pinned error a={account_id} f={folder_id}: {e}")
+        return result
+
+    def _pins_collect_all(self) -> Dict[str, Dict[str, List[int]]]:
+        data: Dict[str, Dict[str, List[int]]] = {}
+        try:
+            for acc in self._pins_list_active_accounts():
+                folders = self._pins_list_folder_ids(acc)
+                per_acc: Dict[str, List[int]] = {}
+                for fid in folders:
+                    per_acc[str(fid)] = self._pins_collect_pinned_for_folder(acc, fid)
+                data[str(acc)] = per_acc
+        except Exception as e:
+            self.log(f"[pins] collect all error: {e}")
+        return data
+
+    def _pins_save_state(self) -> None:
+        if not self.get_setting("pins_persist", True):
+            return
+        try:
+            state = {"version": 1, "accounts": self._pins_collect_all()}
+            self._json_write(PINS_STATE_FILE, state)
+        except Exception as e:
+            self.log(f"[pins] save state error: {e}")
+
+    def _pins_schedule_save(self, delay: int = 600) -> None:
+        try:
+            if self._pins_in_restore or not self.get_setting("pins_persist", True):
+                return
+            if self._pins_save_debounce_pending:
+                return
+            self._pins_save_debounce_pending = True
+
+            def _do_save():
+                try:
+                    self._pins_save_state()
+                finally:
+                    self._pins_save_debounce_pending = False
+
+            run_on_ui_thread(_do_save, delay=delay)
+        except Exception:
+            pass
+
+    def _pins_restore_folder(self, account_id: int, folder_id: int, desired_ids: List[int]) -> None:
+        try:
+            if len(desired_ids) > 300:
+                desired_ids = desired_ids[:300]
+
+            mc = MessagesController.getInstance(account_id)
+            current_ids = self._pins_collect_pinned_for_folder(account_id, folder_id)
+            if current_ids == desired_ids:
+                return
+
+            def _batch_restore():
+                self._pins_in_restore = True
+                try:
+                    desired_set = set(desired_ids)
+                    to_unpin = [did for did in current_ids if did not in desired_set]
+                    for did in to_unpin:
+                        try:
+                            mc.pinDialog(JavaLong(did), False, None, JavaLong(-1))
+                        except Exception:
+                            try:
+                                mc.pinDialog(did, False, None, -1)
+                            except Exception:
+                                pass
+
+                    for did in desired_ids:
+                        try:
+                            mc.pinDialog(JavaLong(did), True, None, JavaLong(-1))
+                        except Exception:
+                            try:
+                                mc.pinDialog(did, True, None, -1)
+                            except Exception:
+                                pass
+                finally:
+                    self._pins_in_restore = False
+
+            run_on_ui_thread(_batch_restore)
+        except Exception as e:
+            self.log(f"[pins] restore folder error a={account_id} f={folder_id}: {e}")
+
+    def _pins_restore_from_saved_state(self) -> None:
+        try:
+            if not self.get_setting("pins_restore_on_start", True):
+                return
+            data = self._json_read(PINS_STATE_FILE, {"accounts": {}})
+            accounts_map = data.get("accounts", {}) or {}
+            for acc_key, folders_map in accounts_map.items():
+                try:
+                    acc_id = int(acc_key)
+                except Exception:
+                    continue
+                if not isinstance(folders_map, dict):
+                    continue
+                for folder_key, dialog_ids in folders_map.items():
+                    try:
+                        fid = int(folder_key)
+                        key = f"{acc_id}:{fid}"
+                        if self._pins_restored_folders.get(key):
+                            continue
+                        self._pins_restore_folder(acc_id, fid, list(dialog_ids or []))
+                        self._pins_restored_folders[key] = True
+                    except Exception:
+                        pass
+        except Exception as e:
+            self.log(f"[pins] restore from saved state error: {e}")
+
+    def _pins_read_current_limits(self) -> List[int]:
+        controller = get_messages_controller()
+        if controller is None:
+            return []
+        return [
+            int(getattr(controller, "maxPinnedDialogsCountDefault", 0) or 0),
+            int(getattr(controller, "maxPinnedDialogsCountPremium", 0) or 0),
+            int(getattr(controller, "maxFolderPinnedDialogsCountDefault", 0) or 0),
+            int(getattr(controller, "maxFolderPinnedDialogsCountPremium", 0) or 0),
+            int(getattr(controller, "dialogFiltersPinnedLimitDefault", 0) or 0),
+            int(getattr(controller, "dialogFiltersPinnedLimitPremium", 0) or 0),
+        ]
+
+    def _pins_apply_limits(self, value: int) -> None:
+        controller = get_messages_controller()
+        if controller is None:
+            return
+        try:
+            set_private_field(controller, "maxPinnedDialogsCountDefault", JavaInteger(value))
+            set_private_field(controller, "maxPinnedDialogsCountPremium", JavaInteger(value))
+            set_private_field(controller, "maxFolderPinnedDialogsCountDefault", JavaInteger(value))
+            set_private_field(controller, "maxFolderPinnedDialogsCountPremium", JavaInteger(value))
+            set_private_field(controller, "dialogFiltersPinnedLimitDefault", JavaInteger(value))
+            set_private_field(controller, "dialogFiltersPinnedLimitPremium", JavaInteger(value))
+        except Exception as e:
+            self.log(f"[pins] Failed to apply limits: {e}")
+
+    def _pins_restore_limits(self) -> None:
+        if not self._pins_original_limits:
+            return
+        controller = get_messages_controller()
+        if controller is None:
+            return
+        try:
+            d_def, d_pre, f_def, f_pre, df_def, df_pre = self._pins_original_limits
+            set_private_field(controller, "maxPinnedDialogsCountDefault", JavaInteger(d_def))
+            set_private_field(controller, "maxPinnedDialogsCountPremium", JavaInteger(d_pre))
+            set_private_field(controller, "maxFolderPinnedDialogsCountDefault", JavaInteger(f_def))
+            set_private_field(controller, "maxFolderPinnedDialogsCountPremium", JavaInteger(f_pre))
+            set_private_field(controller, "dialogFiltersPinnedLimitDefault", JavaInteger(df_def))
+            set_private_field(controller, "dialogFiltersPinnedLimitPremium", JavaInteger(df_pre))
+        except Exception as e:
+            self.log(f"[pins] Failed to restore limits: {e}")
+
+    def _pins_get_max_value(self) -> int:
+        try:
+            raw = self.get_setting("pins_max_value", str(DEFAULT_MAX_PINS))
+            return int(raw) if isinstance(raw, str) else int(raw)
+        except Exception:
+            return DEFAULT_MAX_PINS
+
+    def _pins_on_enabled_change(self, new_value: bool):
+        try:
+            if new_value:
+                self._pins_apply_limits(self._pins_get_max_value())
+            else:
+                self._pins_restore_limits()
+        except Exception as e:
+            self.log(f"[pins] enabled change error: {e}")
+
+    def _pins_on_max_value_change(self, new_value: str):
+        try:
+            value = int(new_value)
+            if value < 1:
+                value = DEFAULT_MAX_PINS
+            if self.get_setting("pins_enabled", True):
+                self._pins_apply_limits(value)
+        except Exception as e:
+            self.log(f"[pins] max_value change error: {e}")
+
+    class _PinDialogHook(MethodHook):
+        def __init__(self, plugin):
+            self.plugin = plugin
+
+        def after_hooked_method(self, param):
+            try:
+                if self.plugin.get_setting("pins_persist", True) and not self.plugin._pins_in_restore:
+                    self.plugin._pins_schedule_save()
+            except Exception:
+                pass
+
+    class _ReorderPinnedHook(MethodHook):
+        def __init__(self, plugin):
+            self.plugin = plugin
+
+        def after_hooked_method(self, param):
+            try:
+                if self.plugin.get_setting("pins_persist", True) and not self.plugin._pins_in_restore:
+                    self.plugin._pins_schedule_save()
+            except Exception:
+                pass
+
+    class _GetDialogsHook(MethodHook):
+        def __init__(self, plugin):
+            self.plugin = plugin
+
+        def after_hooked_method(self, param):
+            try:
+                if not self.plugin.get_setting("pins_restore_on_start", True):
+                    return
+                mc_instance = param.thisObject
+                try:
+                    account_id = int(get_private_field(mc_instance, "currentAccount"))
+                except Exception:
+                    account_id = UserConfig.selectedAccount
+                try:
+                    folder_id = int(param.args[0])
+                except Exception:
+                    folder_id = 0
+                key = f"{account_id}:{folder_id}"
+                if self.plugin._pins_restored_folders.get(key):
+                    return
+                data = self.plugin._json_read(PINS_STATE_FILE, {"accounts": {}})
+                acc_map = (data.get("accounts", {}) or {}).get(str(account_id)) or {}
+                desired = acc_map.get(str(folder_id))
+                if isinstance(desired, list) and desired:
+                    self.plugin._pins_restore_folder(account_id, folder_id, list(desired))
+                self.plugin._pins_restored_folders[key] = True
+            except Exception:
+                pass
+
+    def _pins_install_hooks(self) -> None:
+        try:
+            MC = jclass("org.telegram.messenger.MessagesController")
+            try:
+                pin_method = MC.getClass().getDeclaredMethod(
+                    "pinDialog", JavaLong.TYPE, JavaBoolean.TYPE,
+                    jclass("org.telegram.tgnet.TLRPC$InputPeer"), JavaLong.TYPE,
+                )
+                pin_method.setAccessible(True)
+                self._pins_hook_refs.append(self.hook_method(pin_method, TelegramPlusPlugin._PinDialogHook(self)))
+            except Exception as e:
+                self.log(f"[pins] hook pinDialog failed: {e}")
+
+            try:
+                reorder_method = MC.getClass().getDeclaredMethod(
+                    "reorderPinnedDialogs", JavaInteger.TYPE, jclass("java.util.ArrayList"), JavaLong.TYPE,
+                )
+                reorder_method.setAccessible(True)
+                self._pins_hook_refs.append(self.hook_method(reorder_method, TelegramPlusPlugin._ReorderPinnedHook(self)))
+            except Exception as e:
+                self.log(f"[pins] hook reorderPinnedDialogs failed: {e}")
+
+            try:
+                get_dialogs_method = MC.getClass().getDeclaredMethod("getDialogs", JavaInteger.TYPE)
+                get_dialogs_method.setAccessible(True)
+                self._pins_hook_refs.append(self.hook_method(get_dialogs_method, TelegramPlusPlugin._GetDialogsHook(self)))
+            except Exception as e:
+                self.log(f"[pins] hook getDialogs failed: {e}")
+        except Exception as e:
+            self.log(f"[pins] install hooks error: {e}")
+
+    # ================= CHAT RENAMER (local, own client only) =================
+    def _rename_save(self):
+        self._json_write(RENAMES_FILE, self.renames)
+        self._json_write(ORIGINALS_FILE, self.originals)
+
+    def _rename_install_hooks(self):
+        try:
+            MC = find_class("org.telegram.messenger.MessagesController")
+            UserCls = find_class("org.telegram.tgnet.TLRPC$User")
+            ChatCls = find_class("org.telegram.tgnet.TLRPC$Chat")
+            self._rename_hooks.append(self.hook_method(
+                MC.getClass().getDeclaredMethod("putUser", UserCls, JavaBoolean.TYPE),
+                _PutUserRenameHook(self)))
+            self._rename_hooks.append(self.hook_method(
+                MC.getClass().getDeclaredMethod("putChat", ChatCls, JavaBoolean.TYPE),
+                _PutChatRenameHook(self)))
+        except Exception as e:
+            self.log(f"[rename] Hook Error: {e}")
+
+    def _rename_add_menu_items(self):
+        try:
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.PROFILE_ACTION_MENU,
+                item_id="tgplus_rename_btn",
+                text="Переименовать локально",
+                icon="msg_edit",
+                on_click=self._rename_handle_click,
+                condition="user != null || chat != null"
+            ))
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.PROFILE_ACTION_MENU,
+                item_id="tgplus_reset_btn",
+                text="Сбросить имя",
+                icon="msg_retry",
+                on_click=self._rename_handle_reset,
+                condition="user != null || chat != null"
+            ))
+        except Exception as e:
+            self.log(f"[rename] menu item error: {e}")
+
+    def _rename_handle_click(self, ctx):
+        chat = ctx.get("chat")
+        user = ctx.get("user")
+        if chat:
+            peer_id = -chat.id
+            current_name = chat.title
+            label = "группы"
+        elif user:
+            peer_id = user.id
+            current_name = f"{user.first_name or ''} {user.last_name or ''}".strip()
+            label = "пользователя"
+        else:
+            return
+
+        def show():
+            from android.widget import EditText, LinearLayout
+            from android.graphics import Color, PorterDuff
+            activity = get_last_fragment().getParentActivity()
+            container = LinearLayout(activity)
+            container.setOrientation(1)
+            container.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(20), AndroidUtilities.dp(24), AndroidUtilities.dp(20))
+
+            et = EditText(activity)
+            et.setText(current_name)
+            et.setHint(f"Имя {label}")
+            container.addView(et)
+
+            b = AlertDialogBuilder(activity)
+            b.set_title("Локальное имя")
+            b.set_view(container)
+            b.set_positive_button("ОК", lambda d, w: self._rename_apply(peer_id, et.getText().toString().strip(), current_name))
+            b.set_negative_button("Отмена")
+            b.show()
+
+        run_on_ui_thread(show)
+
+    def _rename_handle_reset(self, ctx):
+        chat = ctx.get("chat")
+        user = ctx.get("user")
+        peer_id = -chat.id if chat else (user.id if user else None)
+        if peer_id is None:
+            return
+        key = str(peer_id)
+        if key in self.renames:
+            original = self.originals.get(key, "")
+            self._rename_apply(peer_id, original, "", is_reset=True)
+            self.renames.pop(key, None)
+            self.originals.pop(key, None)
+            self._rename_save()
+            BulletinHelper.show_success("Имя сброшено")
+
+    def _rename_apply(self, peer_id, new_name, old_name, is_reset=False):
+        if not new_name and not is_reset:
+            return
+        key = str(peer_id)
+        if not is_reset and key not in self.originals:
+            self.originals[key] = old_name
+
+        self.renames[key] = new_name
+        self._rename_save()
+
+        mc = MessagesController.getInstance(UserConfig.selectedAccount)
+        if peer_id > 0:
+            obj = mc.getUser(peer_id)
+            if obj:
+                obj.first_name, obj.last_name = new_name, ""
+        else:
+            obj = mc.getChat(-peer_id)
+            if obj:
+                obj.title = new_name
+
+        self._rename_refresh_ui()
+        if not is_reset:
+            BulletinHelper.show_success("Имя изменено локально")
+
+    def _rename_refresh_ui(self):
+        account = UserConfig.selectedAccount
+        nc = NotificationCenter.getInstance(account)
+
+        def task():
+            try:
+                from java import jint
+                nc.postNotificationName(NotificationCenter.updateInterfaces, jint(1))
+                nc.postNotificationName(NotificationCenter.dialogsUnreadCounterChanged)
+                nc.postNotificationName(NotificationCenter.mainUserInfoChanged)
+            except Exception:
+                pass
+
+        run_on_ui_thread(task)
+
+    def create_settings(self) -> List[Any]:
+        settings = [
+            Header(text="Общие настройки"),
+            Switch(
+                key="enabled",
+                text="Включить плагин",
+                subtext="Главный выключатель для подмены собственных данных (номер, username, дата рождения, бейдж, Premium)",
+                default=True,
+                icon="msg_settings_solar"
+            ),
+            Divider(),
+
+            Header(text="Загрузка файлов"),
+            Switch(
+                key="block_sleep_while_downloading",
+                text="Не давать спать устройству при загрузке",
+                subtext="Файлы продолжают докачиваться при выходе из чата или сворачивании приложения",
+                default=False,
+                icon="msg_download"
+            ),
+            Divider(text="Не ускоряет саму скорость интернета — только не даёт системе прерывать закачку при выходе из чата/приложения."),
+
+            Header(text="Закреплённые чаты"),
+            Switch(
+                key="pins_enabled",
+                text="Снять лимит закреплённых чатов",
+                default=True,
+                icon="msg_pin",
+                on_change=self._pins_on_enabled_change,
+            ),
+            Input(
+                key="pins_max_value",
+                text="Максимум закреплений",
+                default=str(DEFAULT_MAX_PINS),
+                icon="msg_stats",
+                on_change=self._pins_on_max_value_change,
+            ),
+            Switch(key="pins_persist", text="Запоминать закреплённые чаты и их порядок", default=True, icon="msg_pin"),
+            Switch(key="pins_restore_on_start", text="Восстанавливать закрепления при запуске", default=True, icon="msg_pin"),
+            Switch(key="pins_restore_on_unload", text="Возвращать оригинальный лимит при выключении", default=True, icon="msg_revert"),
+            Text(text="Восстановить закрепления сейчас", icon="msg_pin", on_click=lambda v: self._pins_restore_from_saved_state()),
+            Divider(),
+
+            Header(text="Локальное переименование чатов"),
+            Divider(text="Кнопки «Переименовать локально» и «Сбросить имя» доступны в меню профиля пользователя или чата. Изменения видны только вам."),
+
+            Header(text="Информация о профилях"),
+            Switch(key="show_id_enabled", text="Показывать доп. информацию о профиле", default=True, icon="msg_info_solar"),
+            Switch(key="show_id_number", text="Показывать числовой ID", default=True, icon="msg_edit"),
+            Switch(key="show_phone_number", text="Показывать номер телефона", subtext="Только если он и так уже доступен вашему клиенту", default=True, icon="msg_calls_solar"),
+            Switch(key="show_id_era", text="Показывать примерный период регистрации", default=True, icon="msg_calendar2"),
+            Switch(key="author_badge_enabled", text="Показывать значок автора плагина", default=True, icon="msg_star"),
+            Divider(),
+
+            Header(text="Номер телефона"),
+            Switch(key="phone_enabled", text="Подменять свой номер телефона", default=True, icon="msg_calls_solar"),
+            Input(key="custom_phone_num", text="Новый номер (без +)", default="", icon="msg_edit"),
+            Divider(),
+
+            Header(text="Username"),
+            Switch(key="username_enabled", text="Подменять @username", default=True, icon="msg_mention_solar"),
+            Input(key="custom_username", text="Новый @username", default="", icon="msg_edit"),
+            Divider(),
+
+            Header(text="Дата рождения"),
+            Switch(key="birthday_enabled", text="Подменять дату рождения", default=False, icon="msg_calendar2"),
+            Input(key="custom_birthday", text="Дата (ДД.ММ или ДД.ММ.ГГГГ)", default="", icon="msg_edit"),
+            Divider(),
+
+            Header(text="Бейджи"),
+            Switch(key="verified_enabled", text="Verified-бейдж (синяя галочка)", default=False, icon="msg_verified3"),
+            Divider(),
+
+            Header(text="Звёзды и GRAM"),
+            Input(STARS_AMOUNT, "Количество звёзд", default="1000", icon="filled_giveaway_stars", on_change=self.set_amount),
+        ]
+
+        if HAS_TON:
+            settings.append(Input(GRAM_AMOUNT, "Количество GRAM", default="10", icon="filled_giveaway_stars", on_change=lambda v: self.set_amount(v, gram=True)))
+
+        settings.append(Divider())
+        settings.append(Header(text="Premium"))
+        settings.append(Switch(key="premium_enabled", text="Fake Premium", default=False, icon="msg_premium_solar"))
+        settings.append(Divider(text="Все изменения касаются только вашего клиента — реальные данные и Telegram-сервера не меняются."))
+
+        return settings
+
+
+# ================= Внешние классы-хуки =================
+
+class GetBalanceHook(MethodReplacement):
+    def __init__(self, plugin: TelegramPlusPlugin):
+        self.plugin = plugin
+
+    def replace_hooked_method(self, param):
+        return self.decimal_to_amount(HAS_TON and param.thisObject.ton)
+
+    def decimal_to_amount(self, is_gram: bool = False) -> TL_stars.StarsAmount:
+        value = self.plugin.gram_amount if is_gram else self.plugin.stars_amount
+        if is_gram:
+            nano_value = int(value * Decimal("1000000000"))
+            amount = TL_stars.TL_starsTonAmount()
+            amount.amount = nano_value
+            return amount
+
+        frac_part = value - int(value)
+        nanos = int((frac_part * Decimal("1000000000")).to_integral_value())
+
+        if NEW_VERSION:
+            amount = TL_stars.StarsAmount.ofStars(int(value))
+        else:
+            amount = TL_stars.StarsAmount(int(value))
+        amount.nanos = nanos
+        return amount
+
+
+class PriorityKeepHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if not self.plugin.get_setting("block_sleep_while_downloading", False):
+                return
+            if int(param.args[0]) == 0:
+                param.setResult(None)
+        except Exception:
+            pass
+
+
+class CancelLoadingKeepHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if not self.plugin.get_setting("block_sleep_while_downloading", False):
+                return
+            msg = param.args[0] if param.args else None
+            if msg is None:
+                return
+            if msg.getClass().getName() != "org.telegram.messenger.MessageObject":
+                return
+            if bool(getattr(msg, "loadingCancelled", False)):
+                return
+            param.setResult(None)
+        except Exception:
+            pass
+
+
+class _PutUserRenameHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        u = param.args[0]
+        if u and str(u.id) in self.plugin.renames:
+            u.first_name, u.last_name = self.plugin.renames[str(u.id)], ""
+
+
+class _PutChatRenameHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        c = param.args[0]
+        if c and str(-c.id) in self.plugin.renames:
+            c.title = self.plugin.renames[str(-c.id)]
+

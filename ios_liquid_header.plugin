@@ -476,7 +476,7 @@ def configure_avatar_gestures(cloned_avatar, chat_activity, avatar_container, pl
         def _on_tap(*_args):
             try:
                 if avatar_container and hasattr(avatar_container, "openProfile"):
-                    avatar_container.openProfile(False)
+                    avatar_container.openProfile(True)
             except Exception:
                 pass
 
